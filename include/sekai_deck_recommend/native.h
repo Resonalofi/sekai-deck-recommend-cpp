@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -31,7 +32,15 @@ public:
         const std::optional<std::string>& sharedRegion = std::nullopt
     );
 
-    nlohmann::json recommend(const nlohmann::json& options) const;
+    // 谱面计分规则 rules.pb；空数据表示没有
+    void updateMusicRules(
+        std::string_view data,
+        const std::string& region,
+        const std::optional<std::string>& sharedRegion = std::nullopt
+    );
+
+    // chart 为请求歌曲和难度的谱面数据，有它时结果卡组的分数上限按微操算
+    nlohmann::json recommend(const nlohmann::json& options, std::string_view chart = {}) const;
 
 private:
     class Impl;

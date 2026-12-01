@@ -126,6 +126,24 @@ result = sekai_deck_recommend.recommend(options)
 
 For more details of options, please refer the docstring of `sekai_deck_recommend.DeckRecommendOptions`
 
+### Score ranges
+
+Returned decks (except mysekai) carry all-PERFECT ranges `score_min`~`score_max` and
+`live_score_min`~`live_score_max`. The lower bound uses the least favourable skill order
+(the given order for `"specific"`), the upper bound the most favourable one. With chart data
+from Resona-Asset-Updater (`musicmetas/{region}/rules.pb` and `charts/{music_id}_{music_diff}.pb`),
+the upper bound also takes the best frame-level judgement for notes near skill and fever edges.
+`score_max_source` / `live_score_max_source` is `"skill_order"`, `"micro"`, or `None` when the
+range is a single value. Only the returned decks are evaluated, so search speed is unchanged.
+
+```python
+sekai_deck_recommend.update_music_rules(open("rules.pb", "rb").read(), "jp")
+result = sekai_deck_recommend.recommend(options, chart=open("charts/74_expert.pb", "rb").read())
+```
+
+The WASM engine exposes `updateMusicRules(region, bytes)` (returns an error message, empty on
+success) and `recommendWithChart(options, userData, chartBytes)`.
+
 To simulate a marathon memory event, replace `event_id` with `event_me_unit`:
 
 ```python

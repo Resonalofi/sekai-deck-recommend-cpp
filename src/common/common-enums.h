@@ -97,6 +97,10 @@ namespace Enums {
         const int score_up_unit_count = mapEnum(EnumMap::skillEffectType, "score_up_unit_count");
     }
 
+    namespace ActivateNotesJudgmentType {
+        const int perfect = mapEnum(EnumMap::activateNotesJudgmentType, "perfect");
+    }
+
     namespace EventType {
         const int marathon = mapEnum(EnumMap::eventType, "marathon");
         const int cheerful = mapEnum(EnumMap::eventType, "cheerful_carnival");

@@ -3,6 +3,7 @@
 #include "deck-recommend/mysekai-deck-recommend.h"
 #include "deck-recommend/deck-simulation.h"
 #include "data-provider/static-data.h"
+#include "live-score/live-score-range.h"
 
 #include <algorithm>
 #include <iostream>
@@ -11,6 +12,7 @@
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/bind.h>
+#include <emscripten/val.h>
 #elif defined(SEKAI_DECK_RECOMMEND_PYTHON)
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -841,12 +843,28 @@ struct PyRecommendDeck {
     double event_shuffle_unit_bonus_rate = 0.0;
     // 找出这一队的算法，按请求里给出的算法顺序排列
     std::vector<std::string> algorithms;
+    // 全 PERFECT 时 score、live_score 的区间和上限来源（skill_order 最优技能顺序、micro 微操），烤森组卡没有
+    std::optional<int> score_min;
+    std::optional<int> score_max;
+    std::optional<std::string> score_max_source;
+    std::optional<int> live_score_min;
+    std::optional<int> live_score_max;
+    std::optional<std::string> live_score_max_source;
 
 #ifdef SEKAI_DECK_RECOMMEND_PYTHON
     py::dict to_dict() const {
         py::dict result;
         result["score"] = score;
         result["live_score"] = live_score;
+        if (score_min.has_value()) {
+            result["score_min"] = *score_min;
+            result["score_max"] = *score_max;
+            result["score_max_source"] = score_max_source.has_value() ? py::object(py::str(*score_max_source)) : py::none();
+            result["live_score_min"] = *live_score_min;
+            result["live_score_max"] = *live_score_max;
+            result["live_score_max_source"] = live_score_max_source.has_value()
+                ? py::object(py::str(*live_score_max_source)) : py::none();
+        }
         result["mysekai_event_point"] = mysekai_event_point;
         result["total_power"] = total_power;
         result["base_power"] = base_power;
@@ -892,6 +910,16 @@ struct PyRecommendDeck {
             ? dict["event_diff_attr_bonus_rate"].cast<double>() : 0.0;
         deck.event_shuffle_unit_bonus_rate = dict.contains("event_shuffle_unit_bonus_rate")
             ? dict["event_shuffle_unit_bonus_rate"].cast<double>() : 0.0;
+        if (dict.contains("score_min") && !dict["score_min"].is_none()) {
+            deck.score_min = dict["score_min"].cast<int>();
+            deck.score_max = dict["score_max"].cast<int>();
+            if (!dict["score_max_source"].is_none())
+                deck.score_max_source = dict["score_max_source"].cast<std::string>();
+            deck.live_score_min = dict["live_score_min"].cast<int>();
+            deck.live_score_max = dict["live_score_max"].cast<int>();
+            if (!dict["live_score_max_source"].is_none())
+                deck.live_score_max_source = dict["live_score_max_source"].cast<std::string>();
+        }
 
         auto card_list = dict["cards"].cast<py::list>();
         for (const auto& item : card_list) {
@@ -945,6 +973,8 @@ class SekaiDeckRecommend {
 
     std::map<Region, std::shared_ptr<MasterData>> region_masterdata;
     std::map<Region, std::shared_ptr<MusicMetas>> region_musicmetas;
+    // 谱面计分规则（rules.pb），有它和请求的谱面时分数上限按微操算
+    std::map<Region, std::shared_ptr<const MusicRules>> region_music_rules;
 
     struct DeckRecommendOptions {
         int liveType = 0;
@@ -1735,8 +1765,32 @@ public:
         region_musicmetas[REGION_ENUM_MAP.at(region)] = std::move(musicmetas);
     }
 
-    // 推荐卡组
-    PyDeckRecommendResult recommend(const PyDeckRecommendOptions& pyoptions) const {
+    // 从 rules.pb 更新区服计分规则；空数据表示没有
+    void update_music_rules_from_bytes(
+        std::string_view data,
+        const std::string& region,
+        const std::optional<std::string>& shared_region = std::nullopt
+    ) {
+        if (!REGION_ENUM_MAP.count(region))
+            throw std::invalid_argument("Invalid region: " + region);
+        const auto target = REGION_ENUM_MAP.at(region);
+        if (shared_region.has_value()) {
+            if (!REGION_ENUM_MAP.count(shared_region.value()))
+                throw std::invalid_argument("Invalid shared region: " + shared_region.value());
+            const auto shared = region_music_rules.find(REGION_ENUM_MAP.at(shared_region.value()));
+            if (shared == region_music_rules.end())
+                region_music_rules.erase(target);
+            else
+                region_music_rules[target] = shared->second;
+        }
+        else if (data.empty())
+            region_music_rules.erase(target);
+        else
+            region_music_rules[target] = std::make_shared<const MusicRules>(MusicRules::decode(data));
+    }
+
+    // 推荐卡组；chart 为请求歌曲和难度的谱面数据（charts/{歌曲}_{难度}.pb），可以为空
+    PyDeckRecommendResult recommend(const PyDeckRecommendOptions& pyoptions, std::string_view chart = {}) const {
         const long long startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         auto options = construct_options_from_py(pyoptions);
@@ -1772,9 +1826,77 @@ public:
         if (requestedAlgorithms.empty())
             requestedAlgorithms.push_back(options.config.algorithm);
         auto pyResult = construct_result_to_py(result, requestedAlgorithms);
+        if (options.config.target != RecommendTarget::Mysekai && !result.decks.empty())
+            attach_score_ranges(pyResult, result, options, chart);
         pyResult.total_ms = double(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count() - startNs) / 1e6;
         return pyResult;
+    }
+
+private:
+
+    static std::optional<std::string> score_max_source_name(ScoreMaxSource source) {
+        if (source == ScoreMaxSource::micro)
+            return "micro";
+        if (source == ScoreMaxSource::skillOrder)
+            return "skill_order";
+        return std::nullopt;
+    }
+
+    // 只给返回的卡组算分数区间，不影响搜索。谱面数据缺失或解析失败时只按技能顺序给区间。
+    void attach_score_ranges(
+        PyDeckRecommendResult& pyResult,
+        const RecommendResult& result,
+        const DeckRecommendOptions& options,
+        std::string_view chartData
+    ) const {
+        LiveScoreRangeCalculator::Options rangeOptions;
+        rangeOptions.liveType = options.liveType;
+        rangeOptions.liveSkillOrder = options.config.liveSkillOrder;
+        rangeOptions.specificSkillOrder = options.config.specificSkillOrder;
+        rangeOptions.multiTeammateScoreUp = options.config.multiTeammateScoreUp;
+        rangeOptions.multiTeammatePower = options.config.multiTeammatePower;
+        if (!Enums::LiveType::isChallenge(options.liveType)) {
+            const auto& masterData = *options.dataProvider.masterData;
+            const int eventType = EventService(options.dataProvider)
+                .getEventConfig(options.eventId, options.worldBloomCharacterId).eventType;
+            // 同 EventDeckRecommend：5v5 活动的协力按对战 Live 算
+            if (eventType == Enums::EventType::cheerful && options.liveType == Enums::LiveType::multi_live)
+                rangeOptions.liveType = Enums::LiveType::cheerful_live;
+            const bool noEvent = options.eventId == masterData.getNoEventFakeEventId(Enums::EventType::marathon)
+                || options.eventId == masterData.getNoEventFakeEventId(Enums::EventType::cheerful);
+            if (!(noEvent && options.config.target == RecommendTarget::Score))
+                rangeOptions.eventType = eventType;
+        }
+        const auto musicMeta = LiveCalculator(options.dataProvider)
+            .getMusicMeta(options.config.musicId, options.config.musicDiff);
+        const auto rules = region_music_rules.find(options.dataProvider.region);
+        std::optional<LiveScoreRangeCalculator> calculator;
+        if (!chartData.empty() && rules != region_music_rules.end()) {
+            try {
+                const auto chart = MusicChart::decode(chartData);
+                calculator.emplace(options.dataProvider, musicMeta, rangeOptions, rules->second.get(), &chart);
+            }
+            catch (const std::exception&) {
+            }
+        }
+        try {
+            if (!calculator.has_value())
+                calculator.emplace(options.dataProvider, musicMeta, rangeOptions, nullptr, nullptr);
+        }
+        catch (const std::exception&) {
+            return;
+        }
+        for (size_t i = 0; i < result.decks.size(); ++i) {
+            const auto range = calculator->calculate(result.decks[i]);
+            auto& deck = pyResult.decks[i];
+            deck.score_min = range.score.min;
+            deck.score_max = range.score.max;
+            deck.score_max_source = score_max_source_name(range.score.maxSource);
+            deck.live_score_min = range.liveScore.min;
+            deck.live_score_max = range.liveScore.max;
+            deck.live_score_max_source = score_max_source_name(range.liveScore.maxSource);
+        }
     }
 
 };
@@ -1951,6 +2073,12 @@ PYBIND11_MODULE(sekai_deck_recommend, m) {
          .def_readwrite("event_shuffle_unit_bonus_rate", &PyRecommendDeck::event_shuffle_unit_bonus_rate)
          .def_readwrite("wl_sub_deck", &PyRecommendDeck::wl_sub_deck)
          .def_readwrite("algorithms", &PyRecommendDeck::algorithms)
+        .def_readwrite("score_min", &PyRecommendDeck::score_min)
+        .def_readwrite("score_max", &PyRecommendDeck::score_max)
+        .def_readwrite("score_max_source", &PyRecommendDeck::score_max_source)
+        .def_readwrite("live_score_min", &PyRecommendDeck::live_score_min)
+        .def_readwrite("live_score_max", &PyRecommendDeck::live_score_max)
+        .def_readwrite("live_score_max_source", &PyRecommendDeck::live_score_max_source)
         .def_readwrite("cards", &PyRecommendDeck::cards);
     
     py::class_<PyDeckRecommendResult>(m, "DeckRecommendResult")
@@ -1981,7 +2109,24 @@ PYBIND11_MODULE(sekai_deck_recommend, m) {
             py::arg("region"),
             py::arg("shared_region") = std::nullopt
         )
-        .def("recommend", &SekaiDeckRecommend::recommend);
+        .def(
+            "update_music_rules",
+            [](SekaiDeckRecommend& self, const py::bytes& data, const std::string& region,
+               const std::optional<std::string>& shared_region) {
+                self.update_music_rules_from_bytes(std::string_view(data), region, shared_region);
+            },
+            py::arg("data"),
+            py::arg("region"),
+            py::arg("shared_region") = std::nullopt
+        )
+        .def(
+            "recommend",
+            [](const SekaiDeckRecommend& self, const PyDeckRecommendOptions& options, const std::optional<py::bytes>& chart) {
+                return chart.has_value() ? self.recommend(options, std::string_view(*chart)) : self.recommend(options);
+            },
+            py::arg("options"),
+            py::arg("chart") = std::nullopt
+        );
 }
 #else
 namespace {
@@ -2201,6 +2346,17 @@ json resultToJson(const PyDeckRecommendResult& result) {
             {"algorithms", deck.algorithms},
             {"cards", std::move(cards)},
         };
+        if (deck.score_min.has_value()) {
+            const auto source = [](const std::optional<std::string>& value) {
+                return value.has_value() ? json(*value) : json(nullptr);
+            };
+            deckJson["score_min"] = *deck.score_min;
+            deckJson["score_max"] = *deck.score_max;
+            deckJson["score_max_source"] = source(deck.score_max_source);
+            deckJson["live_score_min"] = *deck.live_score_min;
+            deckJson["live_score_max"] = *deck.live_score_max;
+            deckJson["live_score_max_source"] = source(deck.live_score_max_source);
+        }
         if (deck.wl_sub_deck.has_value())
             deckJson["wl_sub_deck"] = std::move(wlSubDeck);
         decks.push_back(std::move(deckJson));
@@ -2259,10 +2415,34 @@ public:
         }
     }
 
+    // 谱面计分规则 rules.pb（Uint8Array）
+    std::string updateMusicRules(const std::string& region, const emscripten::val& data) {
+        try {
+            const auto bytes = emscripten::convertJSArrayToNumberVector<uint8_t>(data);
+            engine.update_music_rules_from_bytes(
+                std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), region);
+            return {};
+        }
+        catch (const std::exception& error) {
+            return error.what();
+        }
+    }
     std::string recommend(const std::string& optionsData, const std::string& userData) {
         try {
             const auto options = optionsFromJson(json::parse(optionsData), userData);
             return resultToJson(engine.recommend(options)).dump();
+        }
+        catch (const std::exception& error) {
+            return json({{"error", error.what()}}).dump();
+        }
+    }
+    // chart 为请求歌曲和难度的谱面数据（Uint8Array），结果卡组带上微操上限
+    std::string recommendWithChart(const std::string& optionsData, const std::string& userData, const emscripten::val& chart) {
+        try {
+            const auto options = optionsFromJson(json::parse(optionsData), userData);
+            const auto bytes = emscripten::convertJSArrayToNumberVector<uint8_t>(chart);
+            return resultToJson(engine.recommend(
+                options, std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()))).dump();
         }
         catch (const std::exception& error) {
             return json({{"error", error.what()}}).dump();
@@ -2280,7 +2460,9 @@ EMSCRIPTEN_BINDINGS(sekai_deck_recommend_wasm) {
         .function("addMasterdata", &WasmDeckRecommendEngine::addMasterdata)
         .function("commitMasterdataUpdate", &WasmDeckRecommendEngine::commitMasterdataUpdate)
         .function("updateMusicmetas", &WasmDeckRecommendEngine::updateMusicmetas)
-        .function("recommend", &WasmDeckRecommendEngine::recommend);
+        .function("updateMusicRules", &WasmDeckRecommendEngine::updateMusicRules)
+        .function("recommend", &WasmDeckRecommendEngine::recommend)
+        .function("recommendWithChart", &WasmDeckRecommendEngine::recommendWithChart);
 }
 #else
 }
@@ -2324,8 +2506,16 @@ void NativeEngine::updateMusicmetas(
     impl->engine.update_musicmetas_from_string(data, region, sharedRegion);
 }
 
-nlohmann::json NativeEngine::recommend(const nlohmann::json& options) const {
-    return resultToJson(impl->engine.recommend(optionsFromJson(options)));
+void NativeEngine::updateMusicRules(
+    std::string_view data,
+    const std::string& region,
+    const std::optional<std::string>& sharedRegion
+) {
+    impl->engine.update_music_rules_from_bytes(data, region, sharedRegion);
+}
+
+nlohmann::json NativeEngine::recommend(const nlohmann::json& options, std::string_view chart) const {
+    return resultToJson(impl->engine.recommend(optionsFromJson(options), chart));
 }
 
 void initializeDataPath(const std::string& path) {

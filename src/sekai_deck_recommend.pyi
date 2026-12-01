@@ -315,6 +315,14 @@ class RecommendDeck:
         event_shuffle_unit_bonus_rate (float): WorldLink finale shuffle-unit bonus rate
         wl_sub_deck (RecommendSupportDeck): Best WorldLink support deck for this main deck, when applicable
         algorithms (List[str]): algorithms that found this deck, ordered as requested
+        score_min (Optional[int]): All-PERFECT lower bound of score, using the least favourable skill order
+            (the given order for "specific"); None for mysekai
+        score_max (Optional[int]): All-PERFECT upper bound of score
+        score_max_source (Optional[str]): Where score_max comes from: "skill_order" (most favourable skill order),
+            "micro" (frame-level timing with chart data), or None when it equals score_min
+        live_score_min (Optional[int]): Same as score_min for live score
+        live_score_max (Optional[int]): Same as score_max for live score
+        live_score_max_source (Optional[str]): Same as score_max_source for live score
         cards (List[RecommendCard]): List of recommended cards in the deck
     """
     score: int
@@ -334,6 +342,12 @@ class RecommendDeck:
     event_shuffle_unit_bonus_rate: float
     wl_sub_deck: Optional[RecommendSupportDeck]
     algorithms: List[str]
+    score_min: Optional[int]
+    score_max: Optional[int]
+    score_max_source: Optional[str]
+    live_score_min: Optional[int]
+    live_score_max: Optional[int]
+    live_score_max_source: Optional[str]
     cards: List[RecommendCard]
 
     def to_dict(self) -> Dict[str, Any]:
@@ -447,11 +461,28 @@ class SekaiDeckRecommend:
         """
         ...
 
-    def recommend(self, options: DeckRecommendOptions) -> DeckRecommendResult:
+    def update_music_rules(
+        self,
+        data: bytes,
+        region: str,
+        shared_region: Optional[str] = None,
+    ) -> None:
+        """
+        Update chart scoring rules (rules.pb) of the specific region; empty bytes remove them
+        Args:
+            data (bytes): rules.pb produced by Resona-Asset-Updater
+            region (str): Region in ["jp", "en", "tw", "kr", "cn"]
+            shared_region (Optional[str]): Loaded region whose rules can be reused
+        """
+        ...
+
+    def recommend(self, options: DeckRecommendOptions, chart: Optional[bytes] = None) -> DeckRecommendResult:
         """
         Recommend event or challenge live decks
         Args:
             options (DeckRecommendOptions): Options for deck recommendation
+            chart (Optional[bytes]): Chart data (charts/{music_id}_{music_diff}.pb) of the requested music.
+                With it and music rules loaded, score_max includes frame-level timing.
         Returns:
             DeckRecommendResult: Recommended decks sorted by score descending
         """
